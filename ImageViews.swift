@@ -60,6 +60,7 @@ struct AssetImageView: View {
             }
         }
         .onAppear { model.load(asset, size: targetSize, fill: fill) }
+        .onChange(of: targetSize) { newSize in model.load(asset, size: newSize, fill: fill) }
         .onDisappear { model.cancel() }
     }
 }
@@ -73,6 +74,29 @@ enum Format {
     static let day: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "d MMM yyyy"
+        return f
+    }()
+
+    static let dayMonth: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "d MMM"
+        return f
+    }()
+
+    /// "13 Dec 2026", "12 Oct – 13 Dec 2026" or "5 Dec 2025 – 13 Dec 2026"
+    static func range(_ a: Date, _ b: Date) -> String {
+        let (start, end) = a <= b ? (a, b) : (b, a)
+        let cal = Calendar.current
+        if cal.isDate(start, inSameDayAs: end) { return day.string(from: end) }
+        if cal.component(.year, from: start) == cal.component(.year, from: end) {
+            return "\(dayMonth.string(from: start)) – \(day.string(from: end))"
+        }
+        return "\(day.string(from: start)) – \(day.string(from: end))"
+    }
+
+    static let month: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM yyyy"
         return f
     }()
 

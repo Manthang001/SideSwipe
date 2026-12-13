@@ -12,11 +12,15 @@ Swipe through the photos and videos on your iPhone in a Photos-style gallery. Sw
 
 ## Using it
 
+- The Library grid runs edge to edge under a see-through header, like the Photos app. Oldest is at the top and newest at the bottom.
+- **Pinch** to zoom. Pinch out to see more, smaller thumbnails with a label at the start of each month, so you can reach old photos fast. Pinch in for bigger thumbnails.
+- The filter button (three lines, top right) shows All Items, Photos, Videos or Screenshots. Photos means still photos without screenshots.
 - Tap **Swipe** in the bottom pill, or tap a photo to start from it.
-- Swipe left to mark for deletion, right to keep. The bottom toolbar has the same actions plus Undo.
+- In the viewer, swipe left to mark for deletion and right to keep. The bottom toolbar has the same actions plus Undo.
 - **Select** lets you tap several photos and mark them with the trash.
 - The red count opens the review list. Delete from Storage asks iOS to delete them (they go to Recently Deleted for 30 days; empty that album in Photos to free the space).
-- The ellipsis menu changes the swipe order and resets your swipes.
+- The filter menu also has the swipe order and Reset All Swipes.
+- Swipe decisions are saved on the phone, so you can stop and continue later.
 
 ## Limits
 

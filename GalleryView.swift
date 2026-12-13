@@ -1,48 +1,93 @@
 import Photos
 import SwiftUI
 
-/// Library screen modelled on the iPhone Photos app: edge-to-edge grid with 1pt gaps,
-/// oldest at the top and newest at the bottom, a Select mode, and a floating bottom pill.
+/// Remembers which grid cells are on screen, so a zoom change can keep your place
+/// and the header can show the date range of what you are looking at.
+final class VisibleTracker: ObservableObject {
+    var visible = Set<Int>()
+    var assetDate: ((Int) -> Date?)?
+    @Published var rangeText = ""
+    private var pending: DispatchWorkItem?
+
+    func anchorIndex() -> Int? {
+        guard !visible.isEmpty else { return nil }
+        let sorted = visible.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    func changed() {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.recompute() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    private func recompute() {
+        guard let lo = visible.min(), let hi = visible.max(),
+              let first = assetDate?(lo), let last = assetDate?(hi) else {
+            if !rangeText.isEmpty { rangeText = "" }
+            return
+        }
+        let text = Format.range(first, last)
+        if text != rangeText { rangeText = text }
+    }
+}
+
+/// Library screen modelled on the iPhone Photos app: the grid runs edge to edge under a
+/// see-through header, pinch to zoom between big thumbnails and a month-labelled overview,
+/// Select mode, a media filter, and a floating pill at the bottom.
 struct GalleryView: View {
     @ObservedObject var vm: CleanerViewModel
     let title: String
 
+    @StateObject private var tracker = VisibleTracker()
     @State private var showDeck = false
     @State private var showReview = false
     @State private var didInitialScroll = false
     @State private var selecting = false
     @State private var selection: Set<String> = []
+    @State private var zoomIndex = 2
+    @State private var pinchScale: CGFloat = 1
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 1), count: 3)
+    /// Columns per zoom level. Pinch out = more columns, pinch in = fewer.
+    private let levels = [1, 2, 3, 4, 6, 9, 13]
+    private let headerHeight: CGFloat = 100
 
     var body: some View {
         NavigationStack {
-            content
-                .navigationTitle(navTitle)
-                .navigationBarTitleDisplayMode(selecting ? .inline : .large)
-                .toolbar {
-                    ToolbarItemGroup(placement: .navigationBarTrailing) {
-                        if !selecting { menu }
-                        Button(selecting ? "Cancel" : "Select") {
-                            selecting.toggle()
-                            selection = []
-                        }
-                        .fontWeight(selecting ? .semibold : .regular)
-                        .disabled(vm.assets.isEmpty)
+            GeometryReader { geo in
+                let top = geo.safeAreaInsets.top
+                let bottom = geo.safeAreaInsets.bottom
+                ZStack {
+                    content(top: top, bottom: bottom, width: geo.size.width)
+                    VStack(spacing: 0) {
+                        header(top: top)
+                        Spacer()
+                        bottomBar
+                            .padding(.bottom, bottom + 6)
                     }
                 }
-                .safeAreaInset(edge: .bottom) { bottomBar }
-                .fullScreenCover(isPresented: $showDeck) { SwipeDeckView(vm: vm) }
-                .sheet(isPresented: $showReview) {
-                    ReviewView(vm: vm) { showReview = false }
-                }
+                .ignoresSafeArea()
+                .background(Color(.systemBackground).ignoresSafeArea())
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .fullScreenCover(isPresented: $showDeck) { SwipeDeckView(vm: vm) }
+            .sheet(isPresented: $showReview) {
+                ReviewView(vm: vm) { showReview = false }
+            }
         }
         .task {
+            tracker.assetDate = { [vm] index in
+                index < vm.assets.count ? vm.assets[index].creationDate : nil
+            }
             if !vm.hasLoaded { await vm.load() }
+            tracker.changed()
         }
     }
 
-    private var navTitle: String {
+    // MARK: Header (blends into the grid)
+
+    private var headerTitle: String {
         guard selecting else { return title }
         switch selection.count {
         case 0: return "Select Items"
@@ -51,77 +96,244 @@ struct GalleryView: View {
         }
     }
 
+    private func header(top: CGFloat) -> some View {
+        ZStack(alignment: .bottom) {
+            // Blur and darken fading out downwards, so the photos show through underneath.
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .mask(
+                        LinearGradient(
+                            colors: [.black, .black, .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                LinearGradient(
+                    colors: [Color(.systemBackground).opacity(0.6), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .allowsHitTesting(false)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(headerTitle)
+                        .font(.system(size: selecting ? 22 : 34, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    if !selecting && !tracker.rangeText.isEmpty {
+                        Text(tracker.rangeText)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if !selecting { filterButton }
+                Button {
+                    selecting.toggle()
+                    selection = []
+                } label: {
+                    Text(selecting ? "Cancel" : "Select")
+                        .font(.system(size: 17, weight: selecting ? .semibold : .regular))
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 18)
+                        .frame(height: 44)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .disabled(vm.assets.isEmpty)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+        }
+        .frame(height: top + headerHeight)
+    }
+
+    private var filterButton: some View {
+        Menu {
+            Picker("Show", selection: Binding(
+                get: { vm.filter },
+                set: { newValue in
+                    vm.filter = newValue
+                    didInitialScroll = false
+                    tracker.visible.removeAll()
+                    Task { await vm.load() }
+                }
+            )) {
+                ForEach(MediaFilter.allCases) { f in
+                    Label(f.title, systemImage: f.icon).tag(f)
+                }
+            }
+            Divider()
+            Picker("Swipe order", selection: $vm.newestFirst) {
+                Text("Newest First").tag(true)
+                Text("Oldest First").tag(false)
+            }
+            Button(role: .destructive) { vm.resetDecisions() } label: {
+                Label("Reset All Swipes", systemImage: "arrow.counterclockwise")
+            }
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundColor(vm.filter == .all ? .primary : .blue)
+                .frame(width: 44, height: 44)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+    }
+
     // MARK: Grid
 
     @ViewBuilder
-    private var content: some View {
+    private func content(top: CGFloat, bottom: CGFloat, width: CGFloat) -> some View {
         if vm.isLoading {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if vm.assets.isEmpty {
             VStack(spacing: 8) {
-                Image(systemName: "photo.on.rectangle")
+                Image(systemName: vm.filter.icon)
                     .font(.system(size: 44))
                     .foregroundStyle(.secondary)
-                Text("No Photos or Videos")
+                Text(vm.filter == .all ? "No Photos or Videos" : "No \(vm.filter.title)")
                     .font(.title3.bold())
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let cols = levels[zoomIndex]
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 1), count: cols)
+            let side = (width - CGFloat(cols - 1)) / CGFloat(cols)
+            // Month labels show from the first zoom-out step, and appear live while pinching out.
+            let showLabels = cols >= 4 || pinchScale < 0.9
             ScrollViewReader { proxy in
                 ScrollView {
+                    Color.clear.frame(height: top + headerHeight)
                     LazyVGrid(columns: columns, spacing: 1) {
-                        ForEach(Array(vm.assets.enumerated()), id: \.element.localIdentifier) { index, asset in
-                            let id = asset.localIdentifier
-                            ThumbCell(
-                                asset: asset,
-                                isMarked: vm.marked.contains(id),
-                                isSelected: selection.contains(id),
-                                selecting: selecting
-                            )
-                            .id(id)
-                            .onTapGesture {
-                                if selecting {
-                                    if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
-                                } else {
-                                    vm.start(atGalleryIndex: index)
-                                    showDeck = true
-                                }
-                            }
+                        ForEach(0..<vm.assets.count, id: \.self) { index in
+                            cell(index: index, cols: cols, side: side, showLabels: showLabels)
                         }
                     }
+                    Color.clear.frame(height: bottom + 90).id("bottom")
                 }
+                .simultaneousGesture(pinch(proxy))
+                .scaleEffect(pinchScale)
                 .onAppear { scrollToEnd(proxy) }
                 .onChange(of: vm.assets.count) { _ in scrollToEnd(proxy) }
             }
         }
     }
 
-    private func scrollToEnd(_ proxy: ScrollViewProxy) {
-        guard !didInitialScroll, let last = vm.assets.last else { return }
-        didInitialScroll = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            proxy.scrollTo(last.localIdentifier, anchor: .bottom)
+    @ViewBuilder
+    private func cell(index: Int, cols: Int, side: CGFloat, showLabels: Bool) -> some View {
+        if index < vm.assets.count {
+            gridCell(asset: vm.assets[index], index: index, cols: cols, side: side, showLabels: showLabels)
         }
     }
 
-    private var menu: some View {
-        Menu {
-            Picker("Swipe order", selection: $vm.newestFirst) {
-                Text("Newest First").tag(true)
-                Text("Oldest First").tag(false)
+    private func gridCell(asset: PHAsset, index: Int, cols: Int, side: CGFloat, showLabels: Bool) -> some View {
+        let id = asset.localIdentifier
+        let label = showLabels ? vm.monthLabels[id] : nil
+        return ThumbCell(
+            asset: asset,
+            side: side,
+            isMarked: vm.marked.contains(id),
+            isSelected: selection.contains(id),
+            selecting: selecting,
+            compact: cols >= 8
+        )
+        .id(id)
+        .overlay(alignment: .topLeading) {
+            if let label = label {
+                monthChip(label)
             }
-            Button {
-                didInitialScroll = false
-                Task { await vm.load() }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+        }
+        .zIndex(label == nil ? 0 : 1)
+        .onAppear {
+            tracker.visible.insert(index)
+            tracker.changed()
+        }
+        .onDisappear {
+            tracker.visible.remove(index)
+            tracker.changed()
+        }
+        .onTapGesture {
+            if selecting {
+                if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
+            } else {
+                vm.start(atGalleryIndex: index)
+                showDeck = true
             }
-            Button(role: .destructive) { vm.resetDecisions() } label: {
-                Label("Reset All Swipes", systemImage: "arrow.counterclockwise")
+        }
+    }
+
+    private func monthChip(_ text: String) -> some View {
+        let parts = text.split(separator: " ")
+        return HStack(spacing: 4) {
+            Text(String(parts.first ?? ""))
+                .foregroundColor(.white)
+            if parts.count > 1 {
+                Text(String(parts[1]))
+                    .foregroundColor(.white.opacity(0.6))
             }
-        } label: {
-            Image(systemName: "ellipsis.circle")
+        }
+        .font(.system(size: 14, weight: .bold))
+        .fixedSize()
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.7), in: Capsule())
+        .padding(5)
+        .allowsHitTesting(false)
+    }
+
+    /// The grid follows your fingers while you pinch. On release it settles on the nearest
+    /// zoom level and the leftover scale eases back to 1, so there is no jump.
+    private func pinch(_ proxy: ScrollViewProxy) -> some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                let current = CGFloat(levels[zoomIndex])
+                let lowest = current / CGFloat(levels.last ?? 1)    // furthest zoom out
+                let highest = current / CGFloat(levels.first ?? 1)  // furthest zoom in
+                pinchScale = min(max(value, lowest), highest)
+            }
+            .onEnded { _ in
+                finishPinch(proxy)
+            }
+    }
+
+    private func finishPinch(_ proxy: ScrollViewProxy) {
+        let old = levels[zoomIndex]
+        let scale = pinchScale
+        let target = Double(old) / Double(scale)
+        let next = levels.indices.min { lhs, rhs in
+            abs(log(Double(levels[lhs])) - log(target)) < abs(log(Double(levels[rhs])) - log(target))
+        } ?? zoomIndex
+
+        if next == zoomIndex {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { pinchScale = 1 }
+            return
+        }
+
+        let ratio = CGFloat(old) / CGFloat(levels[next])
+        let anchor = tracker.anchorIndex()
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            zoomIndex = next
+            pinchScale = scale / ratio
+        }
+        DispatchQueue.main.async {
+            if let a = anchor, a < vm.assets.count {
+                proxy.scrollTo(vm.assets[a].localIdentifier, anchor: .center)
+            }
+            withAnimation(.easeOut(duration: 0.22)) { pinchScale = 1 }
+        }
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        guard !didInitialScroll, !vm.assets.isEmpty else { return }
+        didInitialScroll = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            proxy.scrollTo("bottom", anchor: .bottom)
         }
     }
 
@@ -131,23 +343,21 @@ struct GalleryView: View {
     private var bottomBar: some View {
         if !vm.assets.isEmpty && !vm.isLoading {
             if selecting {
-                // Same layout as the Photos toolbar in Select mode: trash on the right.
-                HStack {
-                    Spacer()
-                    Button {
-                        vm.mark(ids: selection)
-                        selection = []
-                        selecting = false
-                        showReview = true
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 20))
-                    }
-                    .disabled(selection.isEmpty)
+                Button {
+                    vm.mark(ids: selection)
+                    selection = []
+                    selecting = false
+                    showReview = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 20))
+                        .foregroundColor(selection.isEmpty ? .secondary : .red)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 12)
+                        .background(.ultraThinMaterial, in: Capsule())
                 }
-                .padding(.horizontal, 20)
-                .frame(height: 49)
-                .background(.bar)
+                .disabled(selection.isEmpty)
+                .shadow(color: .black.opacity(0.2), radius: 10, y: 3)
             } else {
                 HStack(spacing: 0) {
                     Button {
@@ -155,28 +365,28 @@ struct GalleryView: View {
                         showDeck = true
                     } label: {
                         Text(vm.reviewedCount == 0 ? "Swipe" : "Continue")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 11)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 13)
                     }
 
                     if !vm.marked.isEmpty {
-                        Divider().frame(height: 18)
+                        Divider().frame(height: 20)
                         Button { showReview = true } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "trash")
                                 Text("\(vm.marked.count)")
                             }
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.red)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 11)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 13)
                         }
                     }
                 }
                 .background(.ultraThinMaterial, in: Capsule())
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 3)
-                .padding(.bottom, 8)
+                .shadow(color: .black.opacity(0.2), radius: 10, y: 3)
             }
         }
     }
@@ -184,17 +394,20 @@ struct GalleryView: View {
 
 struct ThumbCell: View {
     let asset: PHAsset
+    var side: CGFloat = 100
     let isMarked: Bool
     var isSelected = false
     var selecting = false
+    var compact = false
 
     var body: some View {
+        let px = min(side * UIScreen.main.scale, 900)
         Color(.secondarySystemBackground)
             .aspectRatio(1, contentMode: .fit)
-            .overlay(AssetImageView(asset: asset, targetSize: CGSize(width: 300, height: 300), fill: true))
+            .overlay(AssetImageView(asset: asset, targetSize: CGSize(width: px, height: px), fill: true))
             .clipped()
             .overlay(alignment: .bottomTrailing) {
-                if asset.mediaType == .video && !selecting {
+                if asset.mediaType == .video && !selecting && !compact {
                     Text(Format.duration(asset.duration))
                         .font(.caption2.bold())
                         .foregroundColor(.white)
@@ -207,7 +420,7 @@ struct ThumbCell: View {
                 if isSelected { Color(.systemBackground).opacity(0.25) }
             }
             .overlay(alignment: .topTrailing) {
-                if isMarked && !selecting {
+                if isMarked && !selecting && !compact {
                     Image(systemName: "trash.circle.fill")
                         .symbolRenderingMode(.palette)
                         .foregroundStyle(.white, .red)
@@ -219,10 +432,10 @@ struct ThumbCell: View {
                 if selecting {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .symbolRenderingMode(isSelected ? .palette : .monochrome)
-                        .foregroundStyle(isSelected ? Color.white : Color.white, isSelected ? Color.blue : Color.white)
-                        .font(.title3)
+                        .foregroundStyle(Color.white, Color.blue)
+                        .font(compact ? .caption : .title3)
                         .shadow(color: .black.opacity(0.4), radius: 2)
-                        .padding(6)
+                        .padding(compact ? 2 : 6)
                 }
             }
             .contentShape(Rectangle())
