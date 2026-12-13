@@ -7,7 +7,7 @@ final class VisibleTracker: ObservableObject {
     var visible = Set<Int>()
     var assetDate: ((Int) -> Date?)?
     @Published var rangeText = ""
-    private var pending: DispatchWorkItem?
+    private var scheduled = false
 
     func anchorIndex() -> Int? {
         guard !visible.isEmpty else { return nil }
@@ -15,11 +15,15 @@ final class VisibleTracker: ObservableObject {
         return sorted[sorted.count / 2]
     }
 
+    /// Cheap to call from every cell: at most one update per 0.1 s.
     func changed() {
-        pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.recompute() }
-        pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self = self else { return }
+            self.scheduled = false
+            self.recompute()
+        }
     }
 
     private func recompute() {
@@ -30,6 +34,26 @@ final class VisibleTracker: ObservableObject {
         }
         let text = Format.range(first, last)
         if text != rangeText { rangeText = text }
+    }
+}
+
+/// The pinch scale lives here, not in the screen's @State, so a pinch only redraws the
+/// small wrapper below instead of rebuilding the whole grid on every frame.
+final class ZoomState: ObservableObject {
+    @Published var scale: CGFloat = 1
+}
+
+struct ZoomScaled<Content: View>: View {
+    @ObservedObject var zoom: ZoomState
+    let content: Content
+
+    init(zoom: ZoomState, @ViewBuilder content: () -> Content) {
+        self.zoom = zoom
+        self.content = content()
+    }
+
+    var body: some View {
+        content.scaleEffect(zoom.scale)
     }
 }
 
@@ -47,11 +71,12 @@ struct GalleryView: View {
     @State private var selecting = false
     @State private var selection: Set<String> = []
     @State private var zoomIndex = 2
-    @State private var pinchScale: CGFloat = 1
+    @StateObject private var zoom = ZoomState()
+    @State private var liveLabels = false
 
     /// Columns per zoom level. Pinch out = more columns, pinch in = fewer.
     private let levels = [1, 2, 3, 4, 6, 9, 13]
-    private let headerHeight: CGFloat = 100
+    private let headerHeight: CGFloat = 72
 
     var body: some View {
         NavigationStack {
@@ -98,26 +123,19 @@ struct GalleryView: View {
 
     private func header(top: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
-            // Blur and darken fading out downwards, so the photos show through underneath.
-            ZStack {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .mask(
-                        LinearGradient(
-                            colors: [.black, .black, .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                LinearGradient(
-                    colors: [Color(.systemBackground).opacity(0.6), .clear],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
+            // Fades from the background colour to clear, so the photos show through underneath.
+            LinearGradient(
+                stops: [
+                    .init(color: Color(.systemBackground).opacity(0.9), location: 0),
+                    .init(color: Color(.systemBackground).opacity(0.7), location: 0.55),
+                    .init(color: Color(.systemBackground).opacity(0), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
             .allowsHitTesting(false)
 
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(headerTitle)
                         .font(.system(size: selecting ? 22 : 34, weight: .bold))
@@ -146,7 +164,7 @@ struct GalleryView: View {
                 .disabled(vm.assets.isEmpty)
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 10)
+            .padding(.bottom, 6)
         }
         .frame(height: top + headerHeight)
     }
@@ -204,8 +222,9 @@ struct GalleryView: View {
             let columns = Array(repeating: GridItem(.flexible(), spacing: 1), count: cols)
             let side = (width - CGFloat(cols - 1)) / CGFloat(cols)
             // Month labels show from the first zoom-out step, and appear live while pinching out.
-            let showLabels = cols >= 4 || pinchScale < 0.9
-            ScrollViewReader { proxy in
+            let showLabels = cols >= 4 || liveLabels
+            ZoomScaled(zoom: zoom) {
+              ScrollViewReader { proxy in
                 ScrollView {
                     Color.clear.frame(height: top + headerHeight)
                     LazyVGrid(columns: columns, spacing: 1) {
@@ -216,9 +235,9 @@ struct GalleryView: View {
                     Color.clear.frame(height: bottom + 90).id("bottom")
                 }
                 .simultaneousGesture(pinch(proxy))
-                .scaleEffect(pinchScale)
                 .onAppear { scrollToEnd(proxy) }
                 .onChange(of: vm.assets.count) { _ in scrollToEnd(proxy) }
+              }
             }
         }
     }
@@ -288,12 +307,15 @@ struct GalleryView: View {
     /// The grid follows your fingers while you pinch. On release it settles on the nearest
     /// zoom level and the leftover scale eases back to 1, so there is no jump.
     private func pinch(_ proxy: ScrollViewProxy) -> some Gesture {
-        MagnificationGesture()
+        let current = CGFloat(levels[zoomIndex])
+        let lowest = current / CGFloat(levels.last ?? 1)    // furthest zoom out
+        let highest = current / CGFloat(levels.first ?? 1)  // furthest zoom in
+        return MagnificationGesture()
             .onChanged { value in
-                let current = CGFloat(levels[zoomIndex])
-                let lowest = current / CGFloat(levels.last ?? 1)    // furthest zoom out
-                let highest = current / CGFloat(levels.first ?? 1)  // furthest zoom in
-                pinchScale = min(max(value, lowest), highest)
+                let clamped = min(max(value, lowest), highest)
+                zoom.scale = clamped
+                let live = clamped < 0.9
+                if live != liveLabels { liveLabels = live }
             }
             .onEnded { _ in
                 finishPinch(proxy)
@@ -302,14 +324,15 @@ struct GalleryView: View {
 
     private func finishPinch(_ proxy: ScrollViewProxy) {
         let old = levels[zoomIndex]
-        let scale = pinchScale
+        let scale = zoom.scale
         let target = Double(old) / Double(scale)
         let next = levels.indices.min { lhs, rhs in
             abs(log(Double(levels[lhs])) - log(target)) < abs(log(Double(levels[rhs])) - log(target))
         } ?? zoomIndex
 
         if next == zoomIndex {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { pinchScale = 1 }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { zoom.scale = 1 }
+            if liveLabels { liveLabels = false }
             return
         }
 
@@ -319,13 +342,14 @@ struct GalleryView: View {
         t.disablesAnimations = true
         withTransaction(t) {
             zoomIndex = next
-            pinchScale = scale / ratio
+            zoom.scale = scale / ratio
         }
         DispatchQueue.main.async {
             if let a = anchor, a < vm.assets.count {
                 proxy.scrollTo(vm.assets[a].localIdentifier, anchor: .center)
             }
-            withAnimation(.easeOut(duration: 0.22)) { pinchScale = 1 }
+            withAnimation(.easeOut(duration: 0.22)) { zoom.scale = 1 }
+            liveLabels = false
         }
     }
 

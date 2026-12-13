@@ -9,7 +9,6 @@ struct SwipeDeckView: View {
 
     @State private var dragX: CGFloat = 0
     @State private var isAnimating = false
-    @State private var videoToPlay: PHAsset?
 
     var body: some View {
         ZStack {
@@ -19,12 +18,6 @@ struct SwipeDeckView: View {
             } else {
                 viewer
             }
-        }
-        .sheet(item: Binding(
-            get: { videoToPlay.map { IdentifiedAsset(asset: $0) } },
-            set: { videoToPlay = $0?.asset }
-        )) { item in
-            VideoSheet(asset: item.asset)
         }
     }
 
@@ -82,21 +75,15 @@ struct SwipeDeckView: View {
                         .padding(.horizontal, 28)
                 }
 
-                AssetImageView(asset: asset, targetSize: size)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .offset(x: dragX)
-                    .overlay {
-                        if asset.mediaType == .video {
-                            Button { videoToPlay = asset } label: {
-                                Image(systemName: "play.circle.fill")
-                                    .symbolRenderingMode(.palette)
-                                    .font(.system(size: 64))
-                                    .foregroundStyle(.white, .black.opacity(0.45))
-                                    .shadow(radius: 4)
-                            }
-                            .offset(x: dragX)
-                        }
+                Group {
+                    if asset.mediaType == .video {
+                        VideoCard(asset: asset, posterSize: size)
+                    } else {
+                        AssetImageView(asset: asset, targetSize: size)
                     }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .offset(x: dragX)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -195,9 +182,4 @@ struct SwipeDeckView: View {
         .padding(.horizontal, 28)
         .padding(.vertical, 4)
     }
-}
-
-struct IdentifiedAsset: Identifiable {
-    let asset: PHAsset
-    var id: String { asset.localIdentifier }
 }

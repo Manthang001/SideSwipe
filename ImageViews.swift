@@ -17,9 +17,16 @@ enum ImageLoader {
 final class AssetImageModel: ObservableObject {
     @Published var image: UIImage?
     private var requestID: PHImageRequestID?
+    private var loadedWidth: CGFloat = 0
+
+    /// Only fetch again when the cell became clearly bigger than the image we already have.
+    func reloadIfNeeded(_ asset: PHAsset, size: CGSize, fill: Bool) {
+        if size.width > loadedWidth * 1.25 { load(asset, size: size, fill: fill) }
+    }
 
     func load(_ asset: PHAsset, size: CGSize, fill: Bool) {
         cancel()
+        loadedWidth = size.width
         let o = PHImageRequestOptions()
         o.deliveryMode = .opportunistic
         o.resizeMode = .fast
@@ -60,7 +67,7 @@ struct AssetImageView: View {
             }
         }
         .onAppear { model.load(asset, size: targetSize, fill: fill) }
-        .onChange(of: targetSize) { newSize in model.load(asset, size: newSize, fill: fill) }
+        .onChange(of: targetSize) { newSize in model.reloadIfNeeded(asset, size: newSize, fill: fill) }
         .onDisappear { model.cancel() }
     }
 }
@@ -105,42 +112,4 @@ enum Format {
         f.dateFormat = "h:mm a"
         return f
     }()
-}
-
-struct VideoSheet: View {
-    let asset: PHAsset
-    @State private var player: AVPlayer?
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let player = player {
-                VideoPlayer(player: player).ignoresSafeArea()
-            } else {
-                ProgressView().tint(.white)
-            }
-        }
-        .overlay(alignment: .topLeading) {
-            Button("Done") { dismiss() }
-                .fontWeight(.semibold)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding()
-        }
-        .onAppear {
-            let o = PHVideoRequestOptions()
-            o.isNetworkAccessAllowed = true
-            PHImageManager.default().requestPlayerItem(forVideo: asset, options: o) { item, _ in
-                guard let item = item else { return }
-                DispatchQueue.main.async {
-                    let p = AVPlayer(playerItem: item)
-                    self.player = p
-                    p.play()
-                }
-            }
-        }
-        .onDisappear { player?.pause() }
-    }
 }
